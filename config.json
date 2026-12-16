@@ -1,0 +1,48 @@
+{
+  "interval_seconds": 300,
+  "filters": {
+    "platforms": ["shopee", "lazada", "sendo"],
+    "include_keywords": [],
+    "exclude_keywords": ["hết hạn", "expired", "đã kết thúc", "đã hết lượt"],
+    "min_discount_percent": 0,
+    "min_discount_vnd": 0,
+    "max_per_cycle": 12
+  },
+  "notifications": {
+    "console": true,
+    "windows_toast": true,
+    "telegram": true,
+    "discord": true
+  },
+  "accesstrade": {
+    "enabled": true,
+    "scope": "public",
+    "limit": 30,
+    "merchants": {
+      "shopee": "shopee",
+      "lazada": "lazada",
+      "sendo": "sendo"
+    }
+  },
+  "shopee_affiliate": {
+    "enabled": true,
+    "endpoint": "https://open-api.affiliate.shopee.vn/graphql",
+    "limit": 20
+  },
+  "lazada_affiliate": {
+    "enabled": true,
+    "base_url": "https://api.lazada.vn/rest",
+    "api_path": "/marketing/voucher/list",
+    "limit": 20
+  },
+  "rss_feeds": [],
+  "json_feeds": [],
+  "telegram_channels": [
+    {
+      "name": "nghiensandeal",
+      "username": "nghiensandeal",
+      "platform": "unknown",
+      "enabled": true
+    }
+  ]
+}

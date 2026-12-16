@@ -1,0 +1,22 @@
+# Secrets (NEVER commit real tokens or API keys)
+.env
+.env.*
+!.env.example
+
+# Runtime database & logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
