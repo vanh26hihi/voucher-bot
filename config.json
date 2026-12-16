@@ -6,7 +6,9 @@
     "exclude_keywords": ["hết hạn", "expired", "đã kết thúc", "đã hết lượt"],
     "min_discount_percent": 0,
     "min_discount_vnd": 0,
-    "max_per_cycle": 12
+    "max_per_cycle": 12,
+    "require_code": false,
+    "exclude_url_hosts": ["noti.sale"]
   },
   "notifications": {
     "console": true,

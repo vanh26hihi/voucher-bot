@@ -46,6 +46,14 @@ class VoucherBotTests(unittest.TestCase):
         self.assertFalse(flt.matches(expired))
         self.assertFalse(flt.matches(low_disc))
 
+        strict_flt = vb.FilterConfig(require_code=True, exclude_url_hosts=["noti.sale"])
+        no_code = vb.build_voucher("Shopee giảm 20% trên banner", platform="shopee", url="https://shp.ee/abc")
+        noti_link = vb.build_voucher("Shopee giảm 20% - Mã: SP20OK", platform="shopee", url="https://noti.sale/deal/1")
+        good_direct = vb.build_voucher("Shopee giảm 20% - Mã: SP20OK", platform="shopee", url="https://shp.ee/abc")
+        self.assertFalse(strict_flt.matches(no_code))
+        self.assertFalse(strict_flt.matches(noti_link))
+        self.assertTrue(strict_flt.matches(good_direct))
+
     def test_sqlite_dedup_and_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = vb.VoucherStore(Path(tmp) / "test.db")

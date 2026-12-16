@@ -206,6 +206,8 @@ class FilterConfig:
         min_discount_percent: int = 0,
         min_discount_vnd: int = 0,
         max_per_cycle: int = 12,
+        require_code: bool = False,
+        exclude_url_hosts: Optional[List[str]] = None,
     ) -> None:
         self.platforms = list(ALLOWED_PLATFORMS) if platforms is None else list(platforms)
         self.include_keywords = [] if include_keywords is None else list(include_keywords)
@@ -217,10 +219,20 @@ class FilterConfig:
         self.min_discount_percent = min_discount_percent
         self.min_discount_vnd = min_discount_vnd
         self.max_per_cycle = max_per_cycle
+        self.require_code = bool(require_code)
+        self.exclude_url_hosts = (
+            [] if exclude_url_hosts is None else [h.lower().strip() for h in exclude_url_hosts if h.strip()]
+        )
 
     def matches(self, v: Voucher) -> bool:
         if self.platforms and v.platform not in self.platforms:
             return False
+        if self.require_code and not v.code:
+            return False
+        if self.exclude_url_hosts and v.url:
+            host = urllib.parse.urlparse(v.url).netloc.lower()
+            if any(host == h or host.endswith("." + h) for h in self.exclude_url_hosts):
+                return False
         hay = f"{v.title} {v.description} {v.code} {v.discount_text}".lower()
         if any(kw.lower() in hay for kw in self.exclude_keywords if kw.strip()):
             return False
@@ -950,11 +962,19 @@ def format_telegram_html(v: Voucher) -> str:
         lines.append(f"🛒 <b>Đơn tối thiểu:</b> {html.escape(format_vnd(v.min_spend_vnd))}")
     if v.code:
         lines.append(f"🎟️ <b>Mã (chạm để chép):</b> <code>{html.escape(v.code)}</code>")
+    else:
+        lines.append("🎟️ <b>Loại mã:</b> Lưu trên banner / ví (không có mã chữ)")
     if v.expires_at:
         lines.append(f"⏳ <b>HSD:</b> {html.escape(v.expires_at)}")
     if v.url:
         safe_link = html.escape(v.url, quote=True)
-        lines.append(f'🔗 <a href="{safe_link}">Mở trang lấy mã ngay</a>')
+        host = urllib.parse.urlparse(v.url).netloc.lower()
+        direct_hosts = ("shopee.vn", "shp.ee", "lazada.vn", "lzd.co", "sendo.vn")
+        if any(host == h or host.endswith("." + h) for h in direct_hosts):
+            link_label = "Mở thẳng sàn lấy mã"
+        else:
+            link_label = f"Mở trang trung gian ({html.escape(host)})"
+        lines.append(f'🔗 <a href="{safe_link}">{link_label}</a>')
     return "\n".join(lines)
 
 
@@ -1267,6 +1287,8 @@ def build_filter_config(cfg: Dict[str, Any]) -> FilterConfig:
         min_discount_percent=int(raw.get("min_discount_percent", 0) or 0),
         min_discount_vnd=int(raw.get("min_discount_vnd", 0) or 0),
         max_per_cycle=max(1, int(raw.get("max_per_cycle", 12) or 12)),
+        require_code=bool(raw.get("require_code", False)),
+        exclude_url_hosts=[str(h) for h in raw.get("exclude_url_hosts", [])],
     )
 
 
