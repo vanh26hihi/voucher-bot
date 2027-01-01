@@ -316,6 +316,17 @@ class VoucherStore:
             )
             """
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                target TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(chat_id, target)
+            )
+            """
+        )
         self.conn.commit()
 
     def get_meta(self, key: str, default: str = "") -> str:
@@ -404,6 +415,77 @@ class VoucherStore:
         cur = self.conn.execute("DELETE FROM vouchers WHERE first_seen_at < ?", (cutoff,))
         self.conn.commit()
         return cur.rowcount
+
+    def latest_zero_deals(self, limit: int = 6) -> List[Voucher]:
+        rows = self.conn.execute(
+            """
+            SELECT platform, title, code, discount_text, url, source_name, first_seen_at
+            FROM vouchers
+            WHERE LOWER(title || ' ' || discount_text) LIKE '%0đ%'
+               OR (title || ' ' || discount_text) LIKE '%0Đ%'
+               OR LOWER(title || ' ' || discount_text) LIKE '%0d%'
+               OR LOWER(title || ' ' || discount_text) LIKE '%1k%'
+               OR LOWER(title || ' ' || discount_text) LIKE '%flash sale%'
+               OR LOWER(title || ' ' || discount_text) LIKE '%freeship 0%'
+            ORDER BY first_seen_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        out: List[Voucher] = []
+        for r in rows:
+            out.append(
+                Voucher(
+                    platform=str(r[0]),
+                    title=str(r[1]),
+                    code=str(r[2]),
+                    discount_text=str(r[3]),
+                    url=str(r[4]),
+                    source_name=str(r[5]),
+                    expires_at=str(r[6]),
+                )
+            )
+        return out
+
+    def remove_by_prefix(self, prefix: str) -> int:
+        clean = (prefix or "").strip().lower()
+        if len(clean) < 4:
+            return 0
+        cur = self.conn.execute("DELETE FROM vouchers WHERE LOWER(fingerprint) LIKE ?", (clean + "%",))
+        self.conn.commit()
+        return cur.rowcount
+
+    def add_track(self, chat_id: str, target: str) -> Tuple[bool, int]:
+        clean_target = (target or "").strip()
+        if not clean_target:
+            return (False, 0)
+        existing = self.conn.execute(
+            "SELECT id FROM watchlist WHERE chat_id = ? AND LOWER(target) = LOWER(?)",
+            (str(chat_id), clean_target),
+        ).fetchone()
+        if existing is not None:
+            return (False, int(existing[0]))
+        cur = self.conn.execute(
+            "INSERT INTO watchlist (chat_id, target, created_at) VALUES (?, ?, ?)",
+            (str(chat_id), clean_target, utc_now_iso()),
+        )
+        self.conn.commit()
+        return (True, int(cur.lastrowid or 0))
+
+    def list_tracks(self, chat_id: str) -> List[Tuple[int, str, str]]:
+        rows = self.conn.execute(
+            "SELECT id, target, created_at FROM watchlist WHERE chat_id = ? ORDER BY id DESC",
+            (str(chat_id),),
+        ).fetchall()
+        return [(int(r[0]), str(r[1]), str(r[2])) for r in rows]
+
+    def remove_track(self, chat_id: str, track_id: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM watchlist WHERE chat_id = ? AND id = ?",
+            (str(chat_id), int(track_id)),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def close(self) -> None:
         self.conn.close()
@@ -1035,14 +1117,95 @@ def send_telegram_text(bot_token: str, chat_id: str, text_html: str) -> bool:
         return False
 
 
+ALLOWED_SHOPEE_HOSTS = ("shopee.vn", "www.shopee.vn", "s.shopee.vn", "shp.ee", "vn.shp.ee")
+SHOPEE_SHORT_HOSTS = ("s.shopee.vn", "shp.ee", "vn.shp.ee")
+SHOPEE_SLUG_ID_RE = re.compile(r"-i\.(\d+)\.(\d+)(?:/|$)")
+SHOPEE_PROD_ID_RE = re.compile(r"^/product/(\d+)/(\d+)(?:/|$)")
+
+
+def is_allowed_shopee_url(raw_url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse((raw_url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in ALLOWED_SHOPEE_HOSTS
+    except Exception:
+        return False
+
+
+def extract_first_shopee_url(text: str) -> str:
+    if not text:
+        return ""
+    for candidate in URL_EXTRACT_PATTERN.findall(text):
+        cleaned = candidate.rstrip("),.;!?")
+        if is_allowed_shopee_url(cleaned):
+            return cleaned
+    return ""
+
+
+def parse_shopee_product_url(raw_url: str) -> Optional[Dict[str, str]]:
+    if not is_allowed_shopee_url(raw_url):
+        return None
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    m = SHOPEE_SLUG_ID_RE.search(parsed.path)
+    if not m:
+        m = SHOPEE_PROD_ID_RE.search(parsed.path)
+    if not m:
+        return None
+    shop_id = m.group(1)
+    item_id = m.group(2)
+    return {
+        "shop_id": shop_id,
+        "item_id": item_id,
+        "canonical_url": f"https://shopee.vn/product/{shop_id}/{item_id}",
+    }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def resolve_shopee_short_url(raw_url: str, timeout: int = 5) -> str:
+    current = (raw_url or "").strip()
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    for _ in range(4):
+        if not is_allowed_shopee_url(current):
+            break
+        parsed = urllib.parse.urlparse(current)
+        host = (parsed.hostname or "").lower()
+        if host not in SHOPEE_SHORT_HOSTS:
+            return current
+        req = urllib.request.Request(current, method="HEAD", headers={"User-Agent": USER_AGENT})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                location = resp.headers.get("Location")
+        except urllib.error.HTTPError as exc:
+            location = exc.headers.get("Location") if exc.headers else None
+        except Exception:
+            break
+        if not location:
+            break
+        next_url = urllib.parse.urljoin(current, location)
+        if not is_allowed_shopee_url(next_url):
+            break
+        current = next_url
+    return current
+
+
 def register_telegram_commands(bot_token: str) -> bool:
     endpoint = f"https://api.telegram.org/bot{bot_token}/setMyCommands"
     payload = {
         "commands": [
             {"command": "all", "description": "Xem mã giảm giá mới nhất (cả 3 sàn)"},
+            {"command": "0d", "description": "Săn deal 0Đ & Flash Sale mới nhất"},
+            {"command": "voucher", "description": "Khung giờ vàng săn mã Shopee"},
             {"command": "shopee", "description": "Xem voucher Shopee mới nhất"},
             {"command": "lazada", "description": "Xem voucher Lazada mới nhất"},
             {"command": "sendo", "description": "Xem voucher Sendo mới nhất"},
+            {"command": "track", "description": "Theo dõi từ khóa hoặc link Shopee"},
+            {"command": "mytracks", "description": "Xem danh sách đang theo dõi"},
             {"command": "check", "description": "Quét nguồn ngay lập tức"},
             {"command": "stats", "description": "Thống kê số mã đã lưu"},
             {"command": "help", "description": "Hướng dẫn dùng bot"},
@@ -1141,26 +1304,130 @@ def process_telegram_updates(
                     handled += 1
             continue
 
-        # Private commands from owner chat.
+        # Private commands and Shopee link inspector from owner chat.
         if not text.startswith("/"):
+            shopee_url = extract_first_shopee_url(text)
+            if shopee_url:
+                handled += 1
+                resolved = resolve_shopee_short_url(shopee_url)
+                info = parse_shopee_product_url(resolved)
+                if info:
+                    sender(
+                        bot_token,
+                        chat_id,
+                        "✅ <b>LINK SHOPEE SẠCH</b>\n"
+                        f"• <b>Shop ID:</b> <code>{info['shop_id']}</code>\n"
+                        f"• <b>Item ID:</b> <code>{info['item_id']}</code>\n"
+                        f"• <b>Link chuẩn:</b> {html.escape(info['canonical_url'])}",
+                    )
+                else:
+                    sender(
+                        bot_token,
+                        chat_id,
+                        f"🔗 <b>Link Shopee:</b> {html.escape(resolved)}\n"
+                        "ℹ️ Link sự kiện/shop (không chứa ShopID/ItemID sản phẩm).",
+                    )
             continue
-        cmd = text.split()[0].split("@")[0].lower()
+        parts = text.split(None, 1)
+        cmd = parts[0].split("@")[0].lower()
+        arg_text = parts[1].strip() if len(parts) > 1 else ""
         handled += 1
         if cmd in ("/start", "/help"):
             src_names = ", ".join(s.name for s in sources) if sources else "chưa cấu hình"
             sender(
                 bot_token,
                 chat_id,
-                "🤖 <b>Bot Săn Voucher (Shopee · Lazada · Sendo)</b>\n\n"
+                "🤖 <b>Bot Săn Voucher &amp; Deal 0Đ (Shopee · Lazada · Sendo)</b>\n\n"
                 "/all — Mã mới nhất cả 3 sàn\n"
-                "/shopee — Mã Shopee mới nhất\n"
-                "/lazada — Mã Lazada mới nhất\n"
-                "/sendo — Mã Sendo mới nhất\n"
+                "/0d — Deal 0Đ &amp; Flash Sale\n"
+                "/voucher — Khung giờ vàng săn mã Shopee\n"
+                "/shopee · /lazada · /sendo — Mã theo từng sàn\n"
+                "/track &lt;từ khóa&gt; — Theo dõi deal/từ khóa\n"
+                "/mytracks · /untrack &lt;id&gt; — Quản lý theo dõi\n"
+                "/adddeal Tên | Giá | URL — Thêm deal thủ công\n"
+                "/deldeal &lt;mã_fp&gt; — Xóa deal theo fingerprint\n"
                 "/check — Quét nguồn ngay lập tức\n"
-                "/stats — Thống kê kho mã\n\n"
-                f"📡 <b>Nguồn đang bật:</b> {html.escape(src_names)}\n"
-                "💡 Mẹo: Thêm bot vào nhóm/kênh săn sale trên Telegram, bot sẽ tự lọc mã và báo riêng cho anh!",
+                "/stats — Thống kê kho mã\n"
+                "🔗 <i>Hoặc dán link Shopee bất kỳ để bóc ShopID/ItemID &amp; lọc link sạch!</i>\n\n"
+                f"📡 <b>Nguồn đang bật:</b> {html.escape(src_names)}",
             )
+        elif cmd in ("/0d", "/deals"):
+            zero_list = store.latest_zero_deals(6)
+            if not zero_list:
+                sender(
+                    bot_token,
+                    chat_id,
+                    "😴 Chưa có deal 0Đ/Flash Sale nào trong kho.\n"
+                    "💡 Dùng <code>/adddeal Tên deal | 0Đ | https://shopee.vn/...</code> hoặc /check để quét thêm.",
+                )
+            else:
+                blocks = [f"🔥 <b>Deal 0Đ &amp; Flash Sale ({len(zero_list)}):</b>"]
+                for v in zero_list:
+                    blocks.append(format_telegram_html(v))
+                sender(bot_token, chat_id, "\n\n".join(blocks)[:3900])
+        elif cmd == "/voucher":
+            sender(
+                bot_token,
+                chat_id,
+                "🎟️ <b>KHUNG GIỜ VÀNG SĂN MÃ SHOPEE</b>\n\n"
+                "• <b>00:00</b>: Reset mã Freeship 0Đ + Mã toàn sàn 15%-50%\n"
+                "• <b>09:00 &amp; 12:00</b>: Flash Sale 0Đ/1K &amp; Voucher Shopee Live\n"
+                "• <b>15:00 &amp; 18:00</b>: Mã Shopee Video giảm 50% (tối đa 25K-30K)\n"
+                "• <b>20:00 &amp; 21:00</b>: Xả kho Live &amp; mã ngành hàng\n\n"
+                "🔗 <a href=\"https://shopee.vn/m/ma-giam-gia\">Mở trang Mã Giảm Giá Shopee</a>",
+            )
+        elif cmd == "/track":
+            if not arg_text:
+                sender(bot_token, chat_id, "⚠️ Cú pháp: <code>/track tai nghe 0d</code>")
+            else:
+                added, trk_id = store.add_track(chat_id, arg_text)
+                if added:
+                    sender(bot_token, chat_id, f"📌 Đã thêm theo dõi #{trk_id}: <b>{html.escape(arg_text)}</b>")
+                else:
+                    sender(bot_token, chat_id, f"ℹ️ Mục này đã có trong danh sách (#{trk_id}).")
+        elif cmd == "/mytracks":
+            tracks = store.list_tracks(chat_id)
+            if not tracks:
+                sender(bot_token, chat_id, "📭 Chưa theo dõi mục nào. Dùng <code>/track &lt;từ khóa&gt;</code>.")
+            else:
+                lines = ["📌 <b>DANH SÁCH ĐANG THEO DÕI</b>"]
+                for tid, tgt, _ in tracks:
+                    lines.append(f"• <code>#{tid}</code> — {html.escape(tgt)}")
+                lines.append("\n💡 Xóa bằng: <code>/untrack &lt;id&gt;</code>")
+                sender(bot_token, chat_id, "\n".join(lines))
+        elif cmd == "/untrack":
+            clean_id = arg_text.lstrip("#").strip()
+            if not clean_id.isdigit():
+                sender(bot_token, chat_id, "⚠️ Cú pháp: <code>/untrack &lt;id&gt;</code>")
+            else:
+                ok = store.remove_track(chat_id, int(clean_id))
+                sender(bot_token, chat_id, f"🗑️ Đã xóa theo dõi #{clean_id}." if ok else "❌ Không tìm thấy ID này.")
+        elif cmd == "/adddeal":
+            deal_parts = [p.strip() for p in arg_text.split("|")]
+            if len(deal_parts) < 3 or not deal_parts[0] or not deal_parts[1] or not safe_http_url(deal_parts[2]):
+                sender(bot_token, chat_id, "⚠️ Cú pháp: <code>/adddeal Tên deal | 0Đ | https://shopee.vn/...</code>")
+            else:
+                v = build_voucher(
+                    deal_parts[0],
+                    platform=detect_platform(deal_parts[2], deal_parts[0]),
+                    description=deal_parts[1],
+                    url=safe_http_url(deal_parts[2]),
+                    source_name="manual-tg",
+                )
+                if not v.discount_text:
+                    v.discount_text = deal_parts[1]
+                store.mark_seen(v, notified=True)
+                sender(
+                    bot_token,
+                    chat_id,
+                    f"✅ Đã lưu deal mới (<code>{v.fingerprint[:8]}</code>):\n{format_telegram_html(v)}",
+                )
+        elif cmd == "/deldeal":
+            if len(arg_text) < 4:
+                sender(bot_token, chat_id, "⚠️ Nhập ít nhất 4 ký tự đầu của fingerprint: <code>/deldeal abcd1234</code>")
+            else:
+                removed = store.remove_by_prefix(arg_text)
+                sender(bot_token, chat_id, f"🗑️ Đã xóa {removed} deal khớp mã." if removed else "❌ Không tìm thấy deal.")
         elif cmd in ("/shopee", "/lazada", "/sendo"):
             plat = cmd.lstrip("/")
             sender(bot_token, chat_id, _format_voucher_list_reply(plat, store.latest(plat, 5), bool(sources)))

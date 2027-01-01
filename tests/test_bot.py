@@ -248,6 +248,73 @@ class VoucherBotTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shopee_link_inspector_and_ssrf_allowlist(self) -> None:
+        self.assertTrue(vb.is_allowed_shopee_url("https://shopee.vn/product/123/456"))
+        self.assertTrue(vb.is_allowed_shopee_url("https://s.shopee.vn/abcXYZ"))
+        self.assertFalse(vb.is_allowed_shopee_url("https://evil.com/shopee.vn"))
+        self.assertFalse(vb.is_allowed_shopee_url("http://127.0.0.1:8080/"))
+
+        extracted = vb.extract_first_shopee_url("Xem deal này https://shopee.vn/Tai-nghe-i.111.222?sp_atk=xyz nha")
+        self.assertEqual(extracted, "https://shopee.vn/Tai-nghe-i.111.222?sp_atk=xyz")
+
+        parsed = vb.parse_shopee_product_url(extracted)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["shop_id"], "111")
+        self.assertEqual(parsed["item_id"], "222")
+        self.assertEqual(parsed["canonical_url"], "https://shopee.vn/product/111/222")
+
+    def test_zero_deals_watchlist_and_shopee_link_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = vb.VoucherStore(Path(tmp) / "tg_up.db")
+            sent = []
+
+            def fake_send(token: str, cid: str, text_html: str) -> bool:
+                sent.append((cid, text_html))
+                return True
+
+            try:
+                updates = [
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "chat": {"id": 123456789},
+                            "text": "/adddeal Tai nghe 0Đ | 0Đ | https://shopee.vn/product/11/22",
+                        },
+                    },
+                    {"update_id": 11, "message": {"chat": {"id": 123456789}, "text": "/0d"}},
+                    {"update_id": 12, "message": {"chat": {"id": 123456789}, "text": "/voucher"}},
+                    {"update_id": 13, "message": {"chat": {"id": 123456789}, "text": "/track tai nghe 0d"}},
+                    {"update_id": 14, "message": {"chat": {"id": 123456789}, "text": "/mytracks"}},
+                    {"update_id": 15, "message": {"chat": {"id": 123456789}, "text": "/untrack 1"}},
+                    {
+                        "update_id": 16,
+                        "message": {
+                            "chat": {"id": 123456789},
+                            "text": "Check link https://shopee.vn/Cap-sac-i.777.888?utm_source=junk",
+                        },
+                    },
+                ]
+                count = vb.process_telegram_updates(
+                    "dummy-token",
+                    "123456789",
+                    store,
+                    [],
+                    vb.FilterConfig(),
+                    [],
+                    send_fn=fake_send,
+                    updates_override=updates,
+                )
+                self.assertEqual(count, 7)
+                self.assertIn("Đã lưu deal mới", sent[0][1])
+                self.assertIn("Tai nghe 0Đ", sent[1][1])
+                self.assertIn("KHUNG GIỜ VÀNG", sent[2][1])
+                self.assertIn("Đã thêm theo dõi #1", sent[3][1])
+                self.assertIn("tai nghe 0d", sent[4][1])
+                self.assertIn("Đã xóa theo dõi #1", sent[5][1])
+                self.assertIn("https://shopee.vn/product/777/888", sent[6][1])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
