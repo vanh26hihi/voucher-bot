@@ -1344,11 +1344,38 @@ def process_telegram_updates(
         if owner_str and chat_id != owner_str:
             entities = msg.get("entities") or msg.get("caption_entities") or []
             entity_urls = " ".join(str(e.get("url") or "") for e in entities if isinstance(e, dict))
+            kb_urls: List[str] = []
+            markup = msg.get("reply_markup") or {}
+            if isinstance(markup, dict):
+                for row in markup.get("inline_keyboard") or []:
+                    if not isinstance(row, list):
+                        continue
+                    for btn in row:
+                        if isinstance(btn, dict) and btn.get("url"):
+                            kb_urls.append(str(btn["url"]))
+            entity_code = ""
+            for e in entities:
+                if isinstance(e, dict) and e.get("type") in ("code", "pre"):
+                    off = int(e.get("offset") or 0)
+                    ln = int(e.get("length") or 0)
+                    if ln > 0:
+                        cand = text[off:off + ln].strip().upper()
+                        if _is_valid_voucher_code(cand):
+                            entity_code = cand
+                            break
+            if not entity_code:
+                entity_code = extract_code(text)
             chat_title = str(chat.get("title") or chat.get("username") or f"chat:{chat_id}")
-            deal_url = pick_best_deal_url(f"{text} {entity_urls}")
+            deal_url = pick_best_deal_url(f"{text} {entity_urls} {' '.join(kb_urls)}")
             title = text.splitlines()[0].strip()[:180]
-            v = build_voucher(title, description=text[:400], url=deal_url, source_name=f"tg-group:{chat_title}")
-            if is_voucher_like(v, text) and v.platform in ALLOWED_PLATFORMS:
+            v = build_voucher(
+                title,
+                code=entity_code,
+                description=text[:400],
+                url=deal_url,
+                source_name=f"tg-group:{chat_title}",
+            )
+            if is_voucher_like(v, text) and (v.platform in ALLOWED_PLATFORMS or bool(entity_code)):
                 if not store.is_seen(v.fingerprint) and flt.matches(v):
                     ok = sender(bot_token, owner_str, format_telegram_html(v))
                     store.mark_seen(v, notified=ok)

@@ -361,6 +361,48 @@ class VoucherBotTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_group_capture_with_inline_keyboard_and_code_entity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = vb.VoucherStore(Path(tmp) / "grp_kb.db")
+            sent = []
+
+            def fake_send(token: str, cid: str, text_html: str) -> bool:
+                sent.append((cid, text_html))
+                return True
+
+            try:
+                msg_text = "Deal HOT 0Đ! Nhập mã SHP0DVIP để chốt đơn ngay"
+                code_off = msg_text.index("SHP0DVIP")
+                updates = [
+                    {
+                        "update_id": 30,
+                        "message": {
+                            "chat": {"id": -5497316536, "title": "Nhóm Săn Voucher"},
+                            "text": msg_text,
+                            "entities": [{"type": "code", "offset": code_off, "length": 8}],
+                            "reply_markup": {
+                                "inline_keyboard": [[{"text": "Mở Shopee", "url": "https://shp.ee/test0d"}]]
+                            },
+                        },
+                    }
+                ]
+                count = vb.process_telegram_updates(
+                    "dummy-token",
+                    "123456789",
+                    store,
+                    [],
+                    vb.FilterConfig(),
+                    [],
+                    send_fn=fake_send,
+                    updates_override=updates,
+                )
+                self.assertEqual(count, 1)
+                self.assertEqual(sent[0][0], "123456789")
+                self.assertIn("SHP0DVIP", sent[0][1])
+                self.assertIn("https://shp.ee/test0d", sent[0][1])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

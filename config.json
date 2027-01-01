@@ -17,7 +17,7 @@
     "discord": true
   },
   "accesstrade": {
-    "enabled": true,
+    "enabled": false,
     "scope": "public",
     "limit": 30,
     "merchants": {
@@ -27,24 +27,18 @@
     }
   },
   "shopee_affiliate": {
-    "enabled": true,
+    "enabled": false,
     "endpoint": "https://open-api.affiliate.shopee.vn/graphql",
     "limit": 20
   },
   "lazada_affiliate": {
-    "enabled": true,
+    "enabled": false,
     "base_url": "https://api.lazada.vn/rest",
     "api_path": "/marketing/voucher/list",
     "limit": 20
   },
   "rss_feeds": [],
   "json_feeds": [],
-  "telegram_channels": [
-    {
-      "name": "nghiensandeal",
-      "username": "nghiensandeal",
-      "platform": "unknown",
-      "enabled": true
-    }
-  ]
+  "telegram_channels": [],
+  "capture_groups": ["-5497316536"]
 }
