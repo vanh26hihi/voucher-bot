@@ -315,6 +315,52 @@ class VoucherBotTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_code_extraction_and_detail_command(self) -> None:
+        self.assertEqual(vb.extract_code("Bào 30% giảm 200K gấp Sếp ơi NGON"), "")
+        self.assertEqual(vb.extract_code("mở ra các mã 20K-160K/0Đ hơn đó"), "")
+        self.assertEqual(vb.extract_code("Mã: SHP99VIP áp toàn sàn"), "SHP99VIP")
+        self.assertEqual(
+            vb.extract_code("Voucher Shopee", raw_html="Lưu ngay <code>LIVE50K</code> nhé"),
+            "LIVE50K",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = vb.VoucherStore(Path(tmp) / "detail.db")
+            sent = []
+
+            def fake_send(token: str, cid: str, text_html: str) -> bool:
+                sent.append((cid, text_html))
+                return True
+
+            try:
+                v = vb.build_voucher(
+                    "Shopee Mall giảm 50K - Mã: SHP50VIP",
+                    platform="shopee",
+                    code="SHP50VIP",
+                    url="https://shopee.vn/m/ma-giam-gia",
+                    source_name="nghiensandeal",
+                )
+                store.mark_seen(v, notified=True)
+                fp8 = v.fingerprint[:8]
+                updates = [
+                    {"update_id": 20, "message": {"chat": {"id": 123456789}, "text": f"/detail_{fp8}"}}
+                ]
+                count = vb.process_telegram_updates(
+                    "dummy-token",
+                    "123456789",
+                    store,
+                    [],
+                    vb.FilterConfig(),
+                    [],
+                    send_fn=fake_send,
+                    updates_override=updates,
+                )
+                self.assertEqual(count, 1)
+                self.assertIn("SHP50VIP", sent[0][1])
+                self.assertIn("nghiensandeal", sent[0][1])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

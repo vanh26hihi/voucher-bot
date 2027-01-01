@@ -50,13 +50,17 @@ PLATFORM_META: Dict[str, Dict[str, Any]] = {
 }
 
 CODE_PATTERNS = (
-    re.compile(r"(?:mã(?:\s+giảm(?:\s+giá)?)?|code|voucher)\s*[:\-]?\s*([A-Z0-9][A-Z0-9_-]{3,24})\b", re.IGNORECASE),
+    re.compile(r"(?:mã(?:\s+giảm(?:\s+giá)?)?|code|voucher)\s*[:\-]\s*([A-Z0-9][A-Z0-9_-]{3,24})\b", re.IGNORECASE),
     re.compile(r"\b([A-Z]{2,}[A-Z0-9]*\d[A-Z0-9_-]{1,20})\b"),
 )
+CODE_TAG_PATTERN = re.compile(r"<(?:code|pre)\b[^>]*>\s*([A-Z0-9][A-Z0-9_-]{3,24})\s*</(?:code|pre)>", re.IGNORECASE)
+CODE_AMOUNT_PATTERN = re.compile(r"^\d+(?:[.,]\d+)?(?:K|M|D|Đ|H|TR|%|K-\d+K)$", re.IGNORECASE)
 CODE_STOPWORDS = {
     "HTTP", "HTTPS", "SHOPEE", "LAZADA", "SENDO", "VOUCHER", "FREESHIP",
     "FLASH", "SALE", "MEGA", "LIVE", "VIDEO", "MALL", "EXTRA", "BONUS",
-    "ORDER", "HTML", "JSON", "VNĐ", "VND", "MAX", "MIN",
+    "ORDER", "HTML", "JSON", "VNĐ", "VND", "MAX", "MIN", "NGON", "BACK",
+    "SHOP", "DEAL", "SANG", "TRUA", "CHIEU", "TOI", "NGAY", "THOI", "VIP",
+    "TIKTOK", "TIKTOKSHOP", "NOTI", "LINK", "XEM", "NHANH", "MOI", "HOT",
 }
 PERCENT_PATTERN = re.compile(r"(?:giảm|hoàn(?:\s+xu)?|off|tới)?\s*(\d{1,2})\s*%", re.IGNORECASE)
 MONEY_PATTERN = re.compile(
@@ -118,21 +122,38 @@ def detect_platform(text: str, url: str = "", default: str = "unknown") -> str:
     return default if default in ALLOWED_PLATFORMS else "unknown"
 
 
-def extract_code(text: str) -> str:
+def _is_valid_voucher_code(candidate: str) -> bool:
+    c = (candidate or "").upper().strip("-_")
+    if len(c) < 4 or len(c) > 24:
+        return False
+    if c in CODE_STOPWORDS or c.isdigit():
+        return False
+    if CODE_AMOUNT_PATTERN.match(c):
+        return False
+    if re.fullmatch(r"\d+[KMDH]|\d+TR", c):
+        return False
+    if re.fullmatch(r"\d+[KMDĐ]?-?\d*[KMDĐ]?", c):
+        return False
+    return True
+
+
+def extract_code(text: str, raw_html: str = "") -> str:
+    if raw_html:
+        for tag_match in CODE_TAG_PATTERN.finditer(raw_html):
+            candidate = tag_match.group(1).upper().strip("-_")
+            if _is_valid_voucher_code(candidate):
+                return candidate
     if not text:
         return ""
     first = CODE_PATTERNS[0].search(text)
     if first:
         candidate = first.group(1).upper().strip("-_")
-        if candidate not in CODE_STOPWORDS and not candidate.isdigit():
+        if _is_valid_voucher_code(candidate):
             return candidate
     for match in CODE_PATTERNS[1].finditer(text):
         candidate = match.group(1).upper().strip("-_")
-        if candidate in CODE_STOPWORDS or candidate.isdigit():
-            continue
-        if re.fullmatch(r"\d+[KMDH]|\d+TR", candidate):
-            continue
-        return candidate
+        if _is_valid_voucher_code(candidate):
+            return candidate
     return ""
 
 
@@ -446,6 +467,33 @@ class VoucherStore:
                 )
             )
         return out
+
+    def get_by_prefix(self, prefix: str) -> Optional[Tuple[str, Voucher]]:
+        clean = (prefix or "").strip().lower()
+        if len(clean) < 4:
+            return None
+        row = self.conn.execute(
+            """
+            SELECT fingerprint, platform, title, code, discount_text, url, source_name, first_seen_at
+            FROM vouchers
+            WHERE LOWER(fingerprint) LIKE ?
+            ORDER BY first_seen_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (clean + "%",),
+        ).fetchone()
+        if row is None:
+            return None
+        v = Voucher(
+            platform=str(row[1]),
+            title=str(row[2]),
+            code=str(row[3]),
+            discount_text=str(row[4]),
+            url=str(row[5]),
+            source_name=str(row[6]),
+            expires_at=str(row[7]),
+        )
+        return (str(row[0]), v)
 
     def remove_by_prefix(self, prefix: str) -> int:
         clean = (prefix or "").strip().lower()
@@ -929,9 +977,11 @@ def parse_telegram_public_channel(
         lm = TG_LINK_PATTERN.search(chunk)
         post_link = lm.group(1).strip() if lm else ""
         deal_url = pick_best_deal_url(raw_html, fallback_url=post_link)
+        extracted_code = extract_code(plain, raw_html=raw_html)
         title = plain.split("|")[0].strip()[:180]
         v = build_voucher(
             title,
+            code=extracted_code,
             description=plain[:400],
             url=deal_url,
             source_name=source_name,
@@ -1057,6 +1107,7 @@ def format_telegram_html(v: Voucher) -> str:
         else:
             link_label = f"Mở trang trung gian ({html.escape(host)})"
         lines.append(f'🔗 <a href="{safe_link}">{link_label}</a>')
+    lines.append(f"🔎 Chi tiết: /detail_{v.fingerprint[:8]}")
     return "\n".join(lines)
 
 
@@ -1428,6 +1479,19 @@ def process_telegram_updates(
             else:
                 removed = store.remove_by_prefix(arg_text)
                 sender(bot_token, chat_id, f"🗑️ Đã xóa {removed} deal khớp mã." if removed else "❌ Không tìm thấy deal.")
+        elif cmd == "/detail" or cmd.startswith("/detail_"):
+            fp_prefix = cmd.split("_", 1)[1] if cmd.startswith("/detail_") else arg_text
+            found = store.get_by_prefix(fp_prefix)
+            if not found:
+                sender(bot_token, chat_id, "❌ Không tìm thấy mã với ID này.")
+            else:
+                full_fp, fv = found
+                detail_lines = [
+                    format_telegram_html(fv),
+                    f"📡 <b>Nguồn:</b> <code>{html.escape(fv.source_name or 'N/A')}</code>",
+                    f"🆔 <b>Fingerprint:</b> <code>{html.escape(full_fp[:12])}</code>",
+                ]
+                sender(bot_token, chat_id, "\n".join(detail_lines))
         elif cmd in ("/shopee", "/lazada", "/sendo"):
             plat = cmd.lstrip("/")
             sender(bot_token, chat_id, _format_voucher_list_reply(plat, store.latest(plat, 5), bool(sources)))
